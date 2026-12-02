@@ -1,13 +1,18 @@
-"""Pull market data from Yahoo Finance for the Family Portfolio Watch page.
+"""Pull market data from Yahoo Finance for the Portfolio Watch pages.
 
-  python fetch.py analyst   # analyst targets + Buy/Hold/Sell counts (once a day)
-  python fetch.py prices    # prices + daily change, then build market.json
+  python fetch.py analyst   # once a day: analyst targets and ratings, company profiles,
+                            # earnings dates, the lower-priced-ideas screen, economic calendar
+  python fetch.py prices    # every run: prices and daily change, then build market.json
+  python fetch.py news      # every run: recent Yahoo Finance headlines for your stocks and the market
 
-Inputs:  universe.json, extra_tickers.txt, out/analyst.json (from the last analyst run)
-Outputs: out/analyst.json, out/market.json  (pushed to the `data` branch by the workflow)
+Inputs:  universe.json         the stocks and funds the pages know about
+         my_tickers.txt        your holdings and watch list (prices, news, earnings dates)
+         extra_tickers.txt     other tickers to price (Top picks on the Family page)
+         out/analyst.json      saved by the last analyst run
+Outputs: out/analyst.json, out/market.json, out/news.json  (pushed to the `data` branch)
 
-Data comes from Yahoo Finance's public endpoints through the yfinance library.
-For personal use only, per Yahoo's terms.
+Data comes from Yahoo Finance's public endpoints through the yfinance library,
+for personal use only, per Yahoo's terms.
 """
 import datetime as dt
 import json
@@ -19,11 +24,22 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "out")
 QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
 SUMMARY_URL = "https://query2.finance.yahoo.com/v10/finance/quoteSummary/"
-MIN_PRICED = 0.8  # refuse to publish if fewer than 80% of tickers got a price
+MIN_PRICED = 0.8  # refuse to publish if fewer than 80% of the list got a price
+PULSE = [("S&P 500", "^GSPC"), ("Nasdaq 100", "^NDX"), ("VIX", "^VIX"),
+         ("Gold", "GC=F"), ("Oil", "CL=F"), ("Bitcoin", "BTC-USD")]
+SCREEN_MAX_PRICE = 30
+SCREEN_LIMIT = 300
 
 
 def now_iso():
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def ts_iso(sec):
+    try:
+        return dt.datetime.fromtimestamp(int(sec), dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def log(msg):
@@ -42,16 +58,31 @@ def num(x):
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
-def load_tickers():
-    uni = json.load(open(os.path.join(ROOT, "universe.json")))["tickers"]
-    extra = []
-    path = os.path.join(ROOT, "extra_tickers.txt")
+def text(x, n=None):
+    s = " ".join(str(x or "").split())
+    return s[:n] if n else s
+
+
+def read_list(name):
+    out, path = [], os.path.join(ROOT, name)
     if os.path.exists(path):
         for line in open(path):
             t = line.split("#")[0].strip().upper()
-            if t and t not in uni and t not in extra:
-                extra.append(t)
-    return uni, extra
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def load_tickers():
+    uni = json.load(open(os.path.join(ROOT, "universe.json")))["tickers"]
+    mine = read_list("my_tickers.txt")
+    extra = [t for t in read_list("extra_tickers.txt") + mine if t not in uni]
+    extra = list(dict.fromkeys(extra))
+    return uni, mine, extra
+
+
+def is_crypto(t):
+    return t.endswith("-USD")
 
 
 # ---------------------------------------------------------------- Yahoo calls
@@ -82,16 +113,18 @@ def get_json(url, params, tries=4):
 
 
 def fetch_quotes(symbols, chunk=50):
-    """Batch quotes: {SYM: {price, chg, prev, time, state, currency}}."""
+    """Batch quotes: {SYM: {price, chg, time, state, currency, name, type, mcap}}."""
     out = {}
     for i in range(0, len(symbols), chunk):
         part = symbols[i:i + chunk]
         res = get_json(QUOTE_URL, {"symbols": ",".join(part), "formatted": "false", "lang": "en-US", "region": "US"})
         rows = (((res or {}).get("quoteResponse") or {}).get("result")) or []
         for r in rows:
-            out[str(r.get("symbol", "")).upper()] = parse_quote(r)
+            q = parse_quote(r)
+            if q:
+                out[str(r.get("symbol", "")).upper()] = q
         time.sleep(0.5)
-    return {k: v for k, v in out.items() if v}
+    return out
 
 
 def parse_quote(r):
@@ -102,8 +135,9 @@ def parse_quote(r):
     chg = num(r.get("regularMarketChangePercent"))
     if chg is None and prev:
         chg = (price / prev - 1) * 100
-    return {"price": price, "chg": chg, "time": r.get("regularMarketTime"),
-            "state": r.get("marketState"), "currency": r.get("currency")}
+    return {"price": price, "chg": chg, "time": r.get("regularMarketTime"), "state": r.get("marketState"),
+            "currency": r.get("currency"), "name": text(r.get("shortName") or r.get("longName"), 60),
+            "type": r.get("quoteType"), "mcap": num(r.get("marketCap"))}
 
 
 def fetch_quotes_fallback(symbols):
@@ -127,21 +161,21 @@ def fetch_quotes_fallback(symbols):
             continue
         price = float(closes[-1])
         chg = (price / float(closes[-2]) - 1) * 100 if len(closes) > 1 and closes[-2] else None
-        out[s] = {"price": price, "chg": chg, "time": None, "state": None, "currency": "USD"}
+        out[s] = {"price": price, "chg": chg, "time": None, "state": None, "currency": "USD", "name": "", "type": None, "mcap": None}
     return out
 
 
-def fetch_analyst(symbol):
-    res = get_json(SUMMARY_URL + symbol, {"modules": "financialData,recommendationTrend", "formatted": "false",
-                                          "lang": "en-US", "region": "US", "symbol": symbol})
+def fetch_summary(symbol, profile=False):
+    mods = "financialData,recommendationTrend" + (",assetProfile,calendarEvents" if profile else "")
+    res = get_json(SUMMARY_URL + symbol, {"modules": mods, "formatted": "false", "lang": "en-US", "region": "US", "symbol": symbol})
     try:
         r = res["quoteSummary"]["result"][0]
     except (TypeError, KeyError, IndexError):
         return None
-    return parse_analyst(r)
+    return parse_summary(r)
 
 
-def parse_analyst(r):
+def parse_summary(r):
     fd = r.get("financialData") or {}
     rec = None
     for row in ((r.get("recommendationTrend") or {}).get("trend") or []):
@@ -151,7 +185,86 @@ def parse_analyst(r):
     a = {"mean": num(fd.get("targetMeanPrice")), "low": num(fd.get("targetLowPrice")),
          "high": num(fd.get("targetHighPrice")), "median": num(fd.get("targetMedianPrice")),
          "n": int(num(fd.get("numberOfAnalystOpinions")) or 0), "r": rec if rec and sum(rec) else None}
-    return a if (a["mean"] or a["r"]) else None
+    prof = r.get("assetProfile") or {}
+    if prof.get("sector") or prof.get("industry"):
+        a["sector"], a["industry"] = text(prof.get("sector"), 40), text(prof.get("industry"), 60)
+    cal = r.get("calendarEvents") or {}
+    dates = [ts_iso(num(d)) for d in ((cal.get("earnings") or {}).get("earningsDate") or []) if num(d)]
+    if dates:
+        a["earn"] = dates[0][:10]
+    if num(cal.get("exDividendDate")):
+        a["exdiv"] = (ts_iso(num(cal.get("exDividendDate"))) or "")[:10]
+    keep = a["mean"] or a["r"] or a.get("sector") or a.get("earn")
+    return a if keep else None
+
+
+def run_screen():
+    """US stocks $1-$30, worth over $1 billion, trading over a million shares a day."""
+    import yfinance as yf
+    from yfinance import EquityQuery as Q
+    query = Q("and", [Q("eq", ["region", "us"]), Q("is-in", ["exchange", "NMS", "NYQ", "NGM", "NCM", "ASE"]),
+                      Q("gt", ["intradaymarketcap", 1e9]), Q("btwn", ["intradayprice", 1, SCREEN_MAX_PRICE]),
+                      Q("gt", ["avgdailyvol3m", 1e6])])
+    out = []
+    for offset in (0, 250):
+        res = yf.screen(query, offset=offset, size=250, sortField="intradaymarketcap", sortAsc=False) or {}
+        rows = res.get("quotes") or []
+        for r in rows:
+            t, price = str(r.get("symbol", "")).upper(), num(r.get("regularMarketPrice"))
+            if t and price:
+                out.append({"t": t, "n": text(r.get("shortName") or r.get("longName"), 60), "mc": num(r.get("marketCap"))})
+        if len(rows) < 250 or len(out) >= SCREEN_LIMIT:
+            break
+        time.sleep(1)
+    return out[:SCREEN_LIMIT]
+
+
+def fetch_econ(days=21):
+    import yfinance as yf
+    today = dt.date.today()
+    df = yf.Calendars().get_economic_events_calendar(start=today.isoformat(), end=(today + dt.timedelta(days=days)).isoformat(), limit=100)
+    out = []
+    if df is None or len(df) == 0:
+        return out
+    for rec in df.reset_index().to_dict("records"):
+        low = {str(k).lower(): v for k, v in rec.items()}
+        if str(low.get("region", "")).upper() not in ("US", "USA", "UNITED STATES"):
+            continue
+        when = low.get("event time")
+        when = when.isoformat() if hasattr(when, "isoformat") else text(when, 40)
+        clean = lambda v: None if v is None or (isinstance(v, float) and v != v) else text(v, 30)
+        out.append({"d": when, "e": text(low.get("event"), 90), "p": clean(low.get("for")),
+                    "x": clean(low.get("expected")), "l": clean(low.get("last"))})
+    return out[:60]
+
+
+def fetch_pulse_refs():
+    """Closes about a week and a month ago, for the market pulse."""
+    import yfinance as yf
+    syms = [s for _, s in PULSE]
+    df = yf.download(syms, period="3mo", interval="1d", group_by="ticker", auto_adjust=False, threads=True, progress=False)
+    out = {}
+    for s in syms:
+        try:
+            closes = df[s]["Close"].dropna().tolist()
+        except Exception:
+            continue
+        if len(closes) >= 22:
+            out[s] = {"w": round(float(closes[-6]), 4), "m": round(float(closes[-22]), 4)}
+    return out
+
+
+def news_item(c, fallback_id=""):
+    """One Yahoo news article (new or old format) -> {id, h, s, ts, src, u}."""
+    content = c.get("content") if isinstance(c.get("content"), dict) else c
+    url = ((content.get("canonicalUrl") or {}).get("url") or (content.get("clickThroughUrl") or {}).get("url")
+           or content.get("link") or "")
+    ts = content.get("pubDate") or content.get("displayTime") or ts_iso(content.get("providerPublishTime"))
+    src = (content.get("provider") or {}).get("displayName") or content.get("publisher") or ""
+    item = {"id": text(c.get("id") or content.get("id") or c.get("uuid") or fallback_id, 64), "h": text(content.get("title"), 200),
+            "s": text(content.get("summary") or content.get("description"), 500), "ts": text(ts, 25), "src": text(src, 60),
+            "u": url if str(url).startswith("https://") else ""}
+    return item if item["h"] else None
 
 
 # ---------------------------------------------------------------- building
@@ -166,7 +279,7 @@ def upside(price, a):
 
 
 def build_ideas(uni, quotes, analyst):
-    """Lower-priced ideas: same rules the page describes under 'Lower-priced ideas'."""
+    """Family page 'Lower-priced ideas': stocks under $30 on the main list."""
     out = []
     for t, info in uni.items():
         if info.get("k") != "s" or t not in quotes:
@@ -190,30 +303,63 @@ def build_ideas(uni, quotes, analyst):
     return [x for x in out if x["g"] == "steady"][:8] + [x for x in out if x["g"] == "spec"][:10]
 
 
-def build_market(uni, extra, quotes, analyst_doc):
-    analyst = analyst_doc.get("t", {})
-    q = {}
-    for t in list(uni) + extra:
+TYPE = {"ETF": "e", "EQUITY": "s", "CRYPTOCURRENCY": "c", "MUTUALFUND": "e"}
+
+
+def build_market(uni, mine, extra, quotes, doc):
+    analyst = doc.get("t", {})
+    screen = doc.get("screen", [])
+    pulse_syms = {s for _, s in PULSE}
+    q, r, names, types, sec = {}, {}, {}, {}, {}
+    order = list(uni) + extra + [s["t"] for s in screen]
+    for t in dict.fromkeys(order):
         qt = quotes.get(t)
+        if t in pulse_syms and t not in mine:
+            continue
         if not qt or (qt.get("currency") and qt["currency"] != "USD"):
             continue
         a = analyst.get(t) or {}
-        is_fund = uni.get(t, {}).get("k") == "e"
-        q[t] = [r2(qt["price"], 4), r2(qt["chg"]),
-                None if is_fund else r2(a.get("mean")),
-                None if is_fund else r2(a.get("low")),
-                None if is_fund else r2(a.get("high"))]
-    states = [v.get("state") for v in quotes.values() if v.get("state")]
-    times = [v["time"] for v in quotes.values() if isinstance(v.get("time"), (int, float))]
+        kind = uni.get(t, {}).get("k") or TYPE.get(qt.get("type") or "", "s")
+        fund = kind == "e" or is_crypto(t)
+        q[t] = [r2(qt["price"], 6 if qt["price"] < 1 else 4), r2(qt["chg"]),
+                None if fund else r2(a.get("mean")), None if fund else r2(a.get("low")), None if fund else r2(a.get("high"))]
+        if a.get("r") and not fund:
+            r[t] = a["r"]
+        names[t] = uni.get(t, {}).get("n") or qt.get("name") or ""
+        types[t] = "c" if is_crypto(t) else kind
+        if a.get("sector") or a.get("industry"):
+            sec[t] = [a.get("sector", ""), a.get("industry", "")]
+        elif t in uni and uni[t].get("s"):
+            sec[t] = [uni[t]["s"], ""]
+    refs = doc.get("pulseRefs", {})
+    pulse = []
+    for label, s in PULSE:
+        qt = quotes.get(s)
+        if not qt:
+            continue
+        ref = refs.get(s, {})
+        pulse.append({"k": label, "s": s, "v": r2(qt["price"]), "d1": r2(qt["chg"]),
+                      "d5": r2((qt["price"] / ref["w"] - 1) * 100) if ref.get("w") else None,
+                      "d21": r2((qt["price"] / ref["m"] - 1) * 100) if ref.get("m") else None})
+    earn = {t: {k: v for k, v in (("e", analyst[t].get("earn")), ("x", analyst[t].get("exdiv"))) if v}
+            for t in mine if t in analyst and (analyst[t].get("earn") or analyst[t].get("exdiv"))}
+    states = [v.get("state") for t, v in quotes.items() if t in uni and v.get("state")]
+    times = [v["time"] for t, v in quotes.items() if t in uni and isinstance(v.get("time"), (int, float))]
     return {
         "asOf": now_iso(),
-        "quoteTime": dt.datetime.fromtimestamp(max(times), dt.timezone.utc).isoformat().replace("+00:00", "Z") if times else None,
+        "quoteTime": ts_iso(max(times)) if times else None,
         "marketState": max(set(states), key=states.count) if states else None,
         "source": "Yahoo Finance",
         "fields": ["price", "chgPct", "target", "targetLow", "targetHigh"],
-        "q": q,
-        "analystAsOf": analyst_doc.get("asOf"),
-        "ideasAsOf": analyst_doc.get("asOf"),
+        "q": q, "r": r, "n": names, "ty": types, "sec": sec,
+        "mine": mine,
+        "pulse": pulse,
+        "screen": [{"t": s["t"], "mc": r2((s.get("mc") or 0) / 1e9, 1)} for s in screen if s["t"] in q],
+        "screenAsOf": doc.get("screenAsOf"),
+        "econ": doc.get("econ", []),
+        "earn": earn,
+        "analystAsOf": doc.get("asOf"),
+        "ideasAsOf": doc.get("asOf"),
         "ideas": build_ideas(uni, quotes, analyst),
     }
 
@@ -234,46 +380,105 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def step(label, fn, default):
+    try:
+        return fn()
+    except Exception as e:
+        log(f"WARNING: {label} failed: {type(e).__name__}: {e}")
+        return default
+
+
 def cmd_analyst():
-    uni, extra = load_tickers()
-    stocks = [t for t, v in uni.items() if v.get("k") == "s"] + extra
-    old = read_json(os.path.join(OUT, "analyst.json"), {}).get("t", {})
-    got = {}
+    uni, mine, extra = load_tickers()
+    old = read_json(os.path.join(OUT, "analyst.json"), {})
+    old_t = old.get("t", {})
+    screen = step("screen", run_screen, None)
+    if screen is None:
+        screen = old.get("screen", [])
+        screen_at = old.get("screenAsOf")
+    else:
+        screen_at = now_iso()
+        log(f"screen: {len(screen)} stocks")
+    stocks = [t for t, v in uni.items() if v.get("k") == "s"] + [t for t in extra if not is_crypto(t)]
+    stocks += [s["t"] for s in screen if s["t"] not in uni and s["t"] not in stocks]
+    mine_set = set(mine)
+    got, fresh = {}, 0
     for i, t in enumerate(stocks):
-        a = fetch_analyst(t)
+        a = fetch_summary(t, profile=t in mine_set or t not in uni)
         if a:
-            got[t] = a
-        elif t in old:
-            got[t] = old[t]  # keep yesterday's numbers rather than dropping the stock
-        if i % 50 == 49:
+            got[t], fresh = a, fresh + 1
+        elif t in old_t:
+            got[t] = old_t[t]  # keep the last numbers rather than dropping the stock
+        if i % 100 == 99:
             log(f"  analyst {i + 1}/{len(stocks)}")
-        time.sleep(0.35)
-    fresh = sum(1 for t in stocks if t in got and got[t] is not old.get(t))
+        time.sleep(0.3)
+    for t in mine:  # funds you own: profile and dividend dates only
+        if t not in got and not is_crypto(t) and uni.get(t, {}).get("k") == "e":
+            a = fetch_summary(t, profile=True)
+            if a:
+                got[t] = a
+            time.sleep(0.3)
     log(f"analyst data: {fresh} fresh, {len(got)} total of {len(stocks)} stocks")
+    econ = step("economic calendar", fetch_econ, None)
+    refs = step("pulse history", fetch_pulse_refs, None)
+    write_json(os.path.join(OUT, "analyst.json"), {
+        "asOf": now_iso() if fresh >= 0.5 * len(stocks) else old.get("asOf"), "source": "Yahoo Finance", "t": got,
+        "screen": screen, "screenAsOf": screen_at,
+        "econ": econ if econ is not None else old.get("econ", []),
+        "pulseRefs": refs if refs else old.get("pulseRefs", {}),
+    })
     if fresh < 0.5 * len(stocks):
-        log("ERROR: fewer than half the stocks returned analyst data; keeping the previous file")
+        log("ERROR: fewer than half the stocks returned fresh analyst data; kept the previous numbers")
         sys.exit(1)
-    write_json(os.path.join(OUT, "analyst.json"), {"asOf": now_iso(), "source": "Yahoo Finance", "t": got})
 
 
 def cmd_prices():
-    uni, extra = load_tickers()
-    symbols = list(uni) + extra
+    uni, mine, extra = load_tickers()
+    doc = read_json(os.path.join(OUT, "analyst.json"), {})
+    screen_syms = [s["t"] for s in doc.get("screen", [])]
+    symbols = list(dict.fromkeys(list(uni) + extra + screen_syms + [s for _, s in PULSE]))
     quotes = fetch_quotes(symbols)
-    missing = [s for s in symbols if s not in quotes]
+    missing = [s for s in list(uni) + extra if s not in quotes]
     if missing:
         log(f"batch quote missed {len(missing)}: {' '.join(missing[:40])}")
         quotes.update(fetch_quotes_fallback(missing))
     priced = sum(1 for t in uni if t in quotes)
-    log(f"priced {priced} of {len(uni)} list tickers, {sum(1 for t in extra if t in quotes)} of {len(extra)} extras")
+    log(f"priced {priced} of {len(uni)} list tickers, {sum(1 for t in extra if t in quotes)} of {len(extra)} extras, "
+        f"{sum(1 for t in screen_syms if t in quotes)} of {len(screen_syms)} screened")
+    not_found = [t for t in mine if t not in quotes]
+    if not_found:
+        log(f"no Yahoo price for: {' '.join(not_found)}")
     if priced < MIN_PRICED * len(uni):
         log("ERROR: fewer than 80% of tickers priced; keeping the previous file")
         sys.exit(1)
-    analyst_doc = read_json(os.path.join(OUT, "analyst.json"), {})
-    market = build_market(uni, extra, quotes, analyst_doc)
+    market = build_market(uni, mine, extra, quotes, doc)
     write_json(os.path.join(OUT, "market.json"), market)
-    log(f"wrote market.json: {len(market['q'])} quotes, {len(market['ideas'])} ideas, state {market['marketState']}")
+    log(f"wrote market.json: {len(market['q'])} quotes, {len(market['r'])} with ratings, {len(market['pulse'])} pulse, "
+        f"{len(market['screen'])} screened, {len(market['ideas'])} ideas, state {market['marketState']}")
+
+
+def cmd_news():
+    import yfinance as yf
+    _, mine, _ = load_tickers()
+    out = {"asOf": now_iso(), "source": "Yahoo Finance", "market": [], "macro": [], "t": {}}
+    for key, query in (("market", "stock market today"), ("macro", "Federal Reserve interest rates inflation")):
+        res = step(f"news search {key}", lambda: yf.Search(query, max_results=0, news_count=20, enable_fuzzy_query=False).news, [])
+        out[key] = [x for x in (news_item(c) for c in res or []) if x]
+        time.sleep(0.5)
+    count = 0
+    for t in mine:
+        items = step(f"news {t}", lambda: yf.Ticker(t).get_news(count=10, tab="news"), [])
+        got = [x for x in (news_item(c) for c in items or []) if x]
+        if got:
+            out["t"][t] = got
+            count += len(got)
+        time.sleep(0.4)
+    log(f"news: {len(out['market'])} market, {len(out['macro'])} macro, {count} items for {len(out['t'])} of {len(mine)} tickers")
+    if not count and not out["market"]:
+        log("ERROR: no news came back; keeping the previous file")
+        sys.exit(1)
+    write_json(os.path.join(OUT, "news.json"), out)
 
 
 if __name__ == "__main__":
-    {"analyst": cmd_analyst, "prices": cmd_prices}[sys.argv[1]]()
+    {"analyst": cmd_analyst, "prices": cmd_prices, "news": cmd_news}[sys.argv[1]]()

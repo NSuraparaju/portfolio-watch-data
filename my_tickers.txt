@@ -1,0 +1,37 @@
+# Your holdings and watch list. Add a ticker here (one per line) to get its
+# price, analyst data, earnings date and news on Portfolio Watch.
+# Crypto uses Yahoo's symbol, like DOGE-USD.
+
+# Holdings
+ALZN
+AMD
+AVGO
+CIFR
+DHT
+DOGE-USD
+FSLR
+GDX
+GOOGL
+HOLO
+KNSA
+NVDA
+NXE
+ONDS
+QQQ
+SAIL
+SES
+SMH
+SPY
+TANH
+VGTK
+VIVS
+WULF
+
+# Watch list
+ACHR
+APLD
+CMG
+DNN
+GRAB
+NU
+PINS
