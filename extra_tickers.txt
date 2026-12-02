@@ -1,0 +1,7 @@
+# Stocks to price that aren't on the page's main list (current Top picks).
+GTX
+RELY
+DAR
+JCAP
+AVEX
+NESR
