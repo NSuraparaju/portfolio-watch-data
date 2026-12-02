@@ -87,6 +87,7 @@ def is_crypto(t):
 
 # ---------------------------------------------------------------- Yahoo calls
 _yf = None
+_fail_streak = 0  # consecutive requests that failed even after retries (Yahoo rate limits)
 
 
 def yahoo():
@@ -99,16 +100,21 @@ def yahoo():
 
 def get_json(url, params, tries=4):
     """GET with backoff on rate limits and server errors."""
+    global _fail_streak
     for i in range(tries):
         try:
-            return yahoo().get_raw_json(url, params=params, timeout=30)
+            res = yahoo().get_raw_json(url, params=params, timeout=30)
+            _fail_streak = 0
+            return res
         except Exception as e:  # HTTPError, YFRateLimitError, timeouts
             code = getattr(getattr(e, "response", None), "status_code", None)
             if code == 404:
+                _fail_streak = 0
                 return None
             wait = 5 * (2 ** i)
             log(f"  retry {i + 1}/{tries} after {type(e).__name__} {code or ''}: waiting {wait}s")
             time.sleep(wait)
+    _fail_streak += 1
     return None
 
 
@@ -167,7 +173,7 @@ def fetch_quotes_fallback(symbols):
 
 def fetch_summary(symbol, profile=False):
     mods = "financialData,recommendationTrend" + (",assetProfile,calendarEvents" if profile else "")
-    res = get_json(SUMMARY_URL + symbol, {"modules": mods, "formatted": "false", "lang": "en-US", "region": "US", "symbol": symbol})
+    res = get_json(SUMMARY_URL + symbol, {"modules": mods, "formatted": "false", "lang": "en-US", "region": "US", "symbol": symbol}, tries=3)
     try:
         r = res["quoteSummary"]["result"][0]
     except (TypeError, KeyError, IndexError):
@@ -220,22 +226,37 @@ def run_screen():
 
 
 def fetch_econ(days=21):
+    """US economic releases for the next three weeks. Yahoo returns at most 100 events
+    per call across all countries, so ask one day at a time and page through busy days."""
+    import warnings
     import yfinance as yf
-    today = dt.date.today()
-    df = yf.Calendars().get_economic_events_calendar(start=today.isoformat(), end=(today + dt.timedelta(days=days)).isoformat(), limit=100)
-    out = []
-    if df is None or len(df) == 0:
-        return out
-    for rec in df.reset_index().to_dict("records"):
-        low = {str(k).lower(): v for k, v in rec.items()}
-        if str(low.get("region", "")).upper() not in ("US", "USA", "UNITED STATES"):
-            continue
-        when = low.get("event time")
-        when = when.isoformat() if hasattr(when, "isoformat") else text(when, 40)
-        clean = lambda v: None if v is None or (isinstance(v, float) and v != v) else text(v, 30)
-        out.append({"d": when, "e": text(low.get("event"), 90), "p": clean(low.get("for")),
-                    "x": clean(low.get("expected")), "l": clean(low.get("last"))})
-    return out[:60]
+    warnings.filterwarnings("ignore", category=UserWarning)
+    clean = lambda v: None if v is None or (isinstance(v, float) and v != v) else text(v, 30)
+    cal, today = yf.Calendars(), dt.date.today()
+    seen, out = set(), []
+    for k in range(days):
+        d0 = today + dt.timedelta(days=k)
+        for page in range(4):
+            df = cal.get_economic_events_calendar(start=d0.isoformat(), end=(d0 + dt.timedelta(days=1)).isoformat(),
+                                                  limit=100, offset=page * 100, force=True)
+            rows = [] if df is None or len(df) == 0 else df.reset_index().to_dict("records")
+            for rec in rows:
+                low = {str(key).lower(): v for key, v in rec.items()}
+                if str(low.get("region", "")).upper() not in ("US", "USA", "UNITED STATES"):
+                    continue
+                when = low.get("event time")
+                when = when.isoformat() if hasattr(when, "isoformat") else text(when, 40)
+                item = {"d": when, "e": text(low.get("event"), 90), "p": clean(low.get("for")),
+                        "x": clean(low.get("expected")), "l": clean(low.get("last"))}
+                key = (item["e"], str(item["d"])[:10])
+                if item["e"] and key not in seen:
+                    seen.add(key)
+                    out.append(item)
+            time.sleep(0.3)
+            if len(rows) < 100:
+                break
+    out.sort(key=lambda x: str(x["d"]))
+    return out[:120]
 
 
 def fetch_pulse_refs():
@@ -404,6 +425,10 @@ def cmd_analyst():
     mine_set = set(mine)
     got, fresh = {}, 0
     for i, t in enumerate(stocks):
+        if _fail_streak >= 6:
+            log(f"Yahoo is refusing requests; keeping the previous numbers for the last {len(stocks) - i} stocks")
+            got.update({x: old_t[x] for x in stocks[i:] if x in old_t})
+            break
         a = fetch_summary(t, profile=t in mine_set or t not in uni)
         if a:
             got[t], fresh = a, fresh + 1
@@ -461,7 +486,7 @@ def cmd_news():
     import yfinance as yf
     _, mine, _ = load_tickers()
     out = {"asOf": now_iso(), "source": "Yahoo Finance", "market": [], "macro": [], "t": {}}
-    for key, query in (("market", "stock market today"), ("macro", "Federal Reserve interest rates inflation")):
+    for key, query in (("market", "stock market today"), ("macro", "Federal Reserve")):
         res = step(f"news search {key}", lambda: yf.Search(query, max_results=0, news_count=20, enable_fuzzy_query=False).news, [])
         out[key] = [x for x in (news_item(c) for c in res or []) if x]
         time.sleep(0.5)
