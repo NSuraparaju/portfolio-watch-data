@@ -14,7 +14,7 @@ on:
         default: true
   push:
     branches: [main]
-    paths: ["fetch.py", "universe.json", "extra_tickers.txt", "requirements.txt", ".github/workflows/**"]
+    paths: ["fetch.py", "universe.json", "my_tickers.txt", "extra_tickers.txt", "requirements.txt", ".github/workflows/**"]
 
 permissions:
   contents: write
@@ -50,6 +50,10 @@ jobs:
 
       - name: Prices
         run: python fetch.py prices
+
+      - name: News headlines
+        continue-on-error: true
+        run: python fetch.py news
 
       - name: Save to the data branch
         run: |
